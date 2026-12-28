@@ -1,128 +1,129 @@
-"""DMT -- Postgres (OLTP) -> MotherDuck (OLAP) migration tool.
-
-Streamlit dashboard: pipeline control, star-schema browser, ad-hoc SQL, and
-the scaled Postgres-vs-MotherDuck benchmark panel.
-"""
-import sys
-from pathlib import Path
-
-ROOT = Path(__file__).resolve().parent
-sys.path.insert(0, str(ROOT / "src"))
-
+"""Pipeshift dashboard: run the migration, check it, explore it, benchmark it."""
+import duckdb
 import pandas as pd
 import plotly.express as px
 import streamlit as st
+from sqlalchemy.exc import SQLAlchemyError
 
-from dmt.extract import run_extract
-from dmt.transform import run_transform
-from dmt.load import run_load, motherduck_connect, STAR_TABLES
-from dmt.benchmark import run_benchmark, DEFAULT_SLICES
+from pipeshift.benchmark import run_benchmark
+from pipeshift.config import get_settings
+from pipeshift.load import connect_target
+from pipeshift.pipeline import PHASES, run_pipeline
+from pipeshift.reconcile import as_table, run_reconcile
+from pipeshift.sql_guard import require_select
+from pipeshift.transform import STAR_TABLES
 
-st.set_page_config(page_title="DMT: OLTP -> OLAP Migration", layout="wide")
-st.title("DMT -- PostgreSQL to MotherDuck")
-st.caption("OULAD dataset: small OLTP source, cloud-native OLAP target.")
+ERRORS = (RuntimeError, FileNotFoundError, SQLAlchemyError, duckdb.Error, ValueError)
 
-page = st.sidebar.radio("Panel", ["Pipeline", "Table Browser", "Ad-hoc SQL", "Benchmark"])
+st.set_page_config(page_title="Pipeshift", layout="wide")
+
+try:
+    settings = get_settings()
+except RuntimeError as error:
+    st.error(str(error))
+    st.stop()
 
 
-def _run_with_log(label, fn):
-    log_box = st.empty()
+def run_with_log(label, fn):
     lines = []
+    with st.status(label, expanded=True) as status:
+        log = st.empty()
 
-    def progress(msg):
-        lines.append(msg)
-        log_box.code("\n".join(lines))
+        def progress(message):
+            lines.append(message)
+            log.code("\n".join(lines), language=None)
 
-    with st.spinner(label):
-        result = fn(progress=progress)
-    st.success(f"{label} complete")
+        try:
+            result = fn(progress=progress)
+        except ERRORS as error:
+            status.update(label=f"{label} failed", state="error")
+            st.error(str(error))
+            return None
+        status.update(label=f"{label} finished", state="complete", expanded=False)
     return result
 
 
-if page == "Pipeline":
-    st.header("Pipeline control")
-    col1, col2, col3, col4 = st.columns(4)
+def show_checks(checks):
+    failed = [c for c in checks if not c.passed]
+    if failed:
+        st.error(f"{len(failed)} of {len(checks)} checks failed. The target does not match the source.")
+    else:
+        st.success(f"All {len(checks)} checks passed. The target matches the source.")
+    st.dataframe(as_table(checks), hide_index=True, width="stretch", height=36 * (len(checks) + 1))
 
-    if col1.button("Run Extract"):
-        counts = _run_with_log("Extract: Postgres -> Parquet", run_extract)
-        st.json(counts)
 
-    if col2.button("Run Transform"):
-        counts = _run_with_log("Transform: Parquet -> star schema", run_transform)
-        st.json(counts)
+st.sidebar.title("Pipeshift")
+st.sidebar.caption(f"PostgreSQL to {settings.target_label}")
+page = st.sidebar.radio("Page", ["Migrate", "Reconcile", "Explore", "Benchmark"],
+                        label_visibility="collapsed")
 
-    if col3.button("Run Load"):
-        try:
-            counts = _run_with_log("Load: star schema -> MotherDuck", run_load)
-            st.json(counts)
-        except RuntimeError as e:
-            st.error(str(e))
+if page == "Migrate":
+    st.header("Migrate")
+    st.write(f"Copies the source tables from PostgreSQL, reshapes them into a star schema, "
+             f"loads them into {settings.target_label} and checks the result against the source.")
+    run_all = st.button("Run the full migration", type="primary")
+    with st.expander("Run one phase"):
+        columns = st.columns(len(PHASES))
+        clicked = [name for column, name in zip(columns, PHASES, strict=True)
+                   if column.button(name.capitalize(), width="stretch")]
+    if run_all:
+        results = run_with_log("Migration", run_pipeline)
+        if results:
+            show_checks(results["reconcile"])
+    elif clicked:
+        result = run_with_log(clicked[0].capitalize(), PHASES[clicked[0]])
+        if result and clicked[0] == "reconcile":
+            show_checks(result)
 
-    if col4.button("Run Full Pipeline", type="primary"):
-        st.subheader("Extract")
-        e = _run_with_log("Extract", run_extract)
-        st.subheader("Transform")
-        t = _run_with_log("Transform", run_transform)
-        st.subheader("Load")
-        try:
-            l = _run_with_log("Load", run_load)
-            st.json({"extract": e, "transform": t, "load": l})
-        except RuntimeError as err:
-            st.error(str(err))
+elif page == "Reconcile":
+    st.header("Reconcile")
+    st.write("Asks PostgreSQL and the target the same questions and compares the answers: "
+             "row counts, totals, blanks, per-course totals and key integrity.")
+    if st.button("Run the checks", type="primary"):
+        st.session_state["checks"] = run_with_log("Reconciliation", run_reconcile)
+    if st.session_state.get("checks"):
+        show_checks(st.session_state["checks"])
 
-elif page == "Table Browser":
-    st.header("Star schema (MotherDuck)")
+elif page == "Explore":
+    st.header("Explore")
     try:
-        con = motherduck_connect()
-        counts = {t: con.execute(f"SELECT count(*) FROM {t}").fetchone()[0] for t in STAR_TABLES}
-        st.dataframe(pd.DataFrame(counts.items(), columns=["table", "rows"]), use_container_width=True)
+        with connect_target() as con:
+            loaded = {row[0] for row in con.execute("SHOW TABLES").fetchall()}
+            if not set(STAR_TABLES) <= loaded:
+                st.info("The target is empty. Run the migration first.")
+                st.stop()
+            counts = [(t, con.execute(f"SELECT count(*) FROM {t}").fetchone()[0]) for t in STAR_TABLES]
+            st.dataframe(pd.DataFrame(counts, columns=["Table", "Rows"]), hide_index=True)
+            table = st.selectbox("Preview a table", list(STAR_TABLES))
+            preview = con.execute(f"SELECT * FROM {table} LIMIT 100").df()
+            st.dataframe(preview, hide_index=True, width="stretch")
 
-        table = st.selectbox("Preview a table", STAR_TABLES)
-        n = st.slider("Rows to preview", 10, 1000, 100)
-        df = con.execute(f"SELECT * FROM {table} LIMIT {n}").fetchdf()
-        st.dataframe(df, use_container_width=True)
-        con.close()
-    except RuntimeError as e:
-        st.error(str(e))
+            st.subheader("Query the star schema")
+            sql = st.text_area("SQL (read only)", height=150, value=(
+                "SELECT code_module, activity_type, sum(sum_click) AS clicks\n"
+                "FROM fact_vle_interaction JOIN dim_course USING (course_key)\n"
+                "GROUP BY ALL ORDER BY clicks DESC LIMIT 20"))
+            if st.button("Run query"):
+                st.dataframe(con.execute(require_select(con, sql)).df(), hide_index=True, width="stretch")
+    except ERRORS as error:
+        st.error(str(error))
 
-elif page == "Ad-hoc SQL":
-    st.header("Ad-hoc SQL against MotherDuck")
-    sql = st.text_area("SQL", "SELECT * FROM fact_vle_interaction LIMIT 20", height=120)
-    if st.button("Run query"):
-        try:
-            con = motherduck_connect()
-            df = con.execute(sql).fetchdf()
-            con.close()
-            st.dataframe(df, use_container_width=True)
-        except Exception as e:
-            st.error(str(e))
-
-elif page == "Benchmark":
-    st.header("Postgres vs. MotherDuck: scaled benchmark")
-    st.markdown(
-        "Same query shape (group-by + AVG + COUNT over the VLE click data), "
-        "run against both engines at increasing row-count slices, selecting "
-        "the **same underlying rows** on both sides via the original row id. "
-        "Postgres uses only its standard OLTP indexes -- nothing added to "
-        "specifically speed up this query."
-    )
-    repeats = st.slider("Repeats per slice (median is plotted)", 1, 5, 3)
-
-    if st.button("Run benchmark", type="primary"):
-        try:
-            df = run_benchmark(slices=DEFAULT_SLICES, repeats=repeats, progress=st.write)
-            st.session_state["benchmark_df"] = df
-        except RuntimeError as e:
-            st.error(str(e))
-
-    df = st.session_state.get("benchmark_df")
-    if df is not None:
-        summary = df.groupby(["engine", "rows"], as_index=False)["seconds"].median()
-        fig = px.line(
-            summary, x="rows", y="seconds", color="engine", markers=True,
-            log_x=True, log_y=True,
-            title="Query latency vs. row-count slice (median of repeats)",
-            labels={"rows": "Rows aggregated", "seconds": "Latency (s)"},
-        )
-        st.plotly_chart(fig, use_container_width=True)
-        st.dataframe(summary, use_container_width=True)
+else:
+    st.header("Benchmark")
+    st.write("Runs the same aggregation over the same rows on both engines. PostgreSQL keeps its "
+             "normal OLTP indexes. Times include the network trip when the target is MotherDuck.")
+    repeats = st.slider("Runs per measurement (the median is shown)", 1, 5, 3)
+    if st.button("Run the benchmark", type="primary"):
+        st.session_state["benchmark"] = run_with_log(
+            "Benchmark", lambda progress: run_benchmark(repeats=repeats, progress=progress))
+    results = st.session_state.get("benchmark")
+    if results is not None:
+        summary = results.groupby(["engine", "rows"], as_index=False)["seconds"].median()
+        summary["rows"] = summary["rows"].map("{:,}".format)
+        chart = px.bar(summary, x="rows", y="seconds", color="engine", barmode="group", text_auto=".3f",
+                       category_orders={"engine": ["PostgreSQL", settings.target_label]},
+                       color_discrete_sequence=["#336791", "#E08A00"],
+                       labels={"rows": "Rows read", "seconds": "Median time (seconds)", "engine": ""})
+        chart.update_xaxes(type="category")
+        st.plotly_chart(chart, width="stretch")
+        st.dataframe(summary.pivot(index="rows", columns="engine", values="seconds"), width="stretch")

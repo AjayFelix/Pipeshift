@@ -1,7 +1,7 @@
 -- OLTP source schema: normalized OULAD tables, mirroring the source CSVs.
 -- Indexing follows a "realistically administered OLTP system" rule: primary
 -- keys and foreign-key/lookup columns are indexed; nothing is added here to
--- specifically speed up the analytical benchmark query (see design doc).
+-- specifically speed up the analytical benchmark query.
 
 DROP TABLE IF EXISTS student_vle CASCADE;
 DROP TABLE IF EXISTS student_assessment CASCADE;
@@ -47,8 +47,8 @@ CREATE TABLE student_info (
     gender                 VARCHAR(5),
     region                 VARCHAR(50),
     highest_education      VARCHAR(50),
-    imd_band                VARCHAR(10),
-    age_band                VARCHAR(10),
+    imd_band               VARCHAR(10),
+    age_band               VARCHAR(10),
     num_of_prev_attempts    INTEGER,
     studied_credits        INTEGER,
     disability             VARCHAR(5),
