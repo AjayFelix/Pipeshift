@@ -74,5 +74,16 @@ def run_benchmark(repeats: int = REPEATS, progress=print) -> pd.DataFrame:
     return pd.DataFrame(rows)
 
 
+def summarise(results: pd.DataFrame) -> tuple[pd.DataFrame, str]:
+    """Median seconds for each engine and slice, and the main finding in words."""
+    summary = results.pivot_table(index="rows", columns="engine", values="seconds", aggfunc="median")
+    largest = summary.iloc[-1].sort_values()
+    ratio = largest.iloc[1] / largest.iloc[0]
+    if ratio < 1.1:
+        return summary, f"Both engines take about the same time on {summary.index[-1]:,} rows"
+    times = f"{ratio:.1f}".removesuffix(".0")
+    return summary, f"{largest.index[0]} is {times} times faster on {summary.index[-1]:,} rows"
+
+
 if __name__ == "__main__":
     run_benchmark()
