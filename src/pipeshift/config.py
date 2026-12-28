@@ -36,6 +36,14 @@ class Settings:
         return self.data_dir / "pipeshift.duckdb"
 
     @property
+    def reconciliation_path(self) -> Path:
+        return self.data_dir / "reconciliation.json"
+
+    @property
+    def target_name(self) -> str:
+        return f"md:{self.motherduck_db}" if self.target == "motherduck" else self.duckdb_path.name
+
+    @property
     def target_label(self) -> str:
         return "MotherDuck" if self.target == "motherduck" else "DuckDB (local)"
 

@@ -9,7 +9,7 @@ from pipeshift.benchmark import run_benchmark
 from pipeshift.config import get_settings
 from pipeshift.load import connect_target
 from pipeshift.pipeline import PHASES, run_pipeline
-from pipeshift.reconcile import as_table, run_reconcile
+from pipeshift.reconcile import run_reconcile
 from pipeshift.sql_guard import require_select
 from pipeshift.transform import STAR_TABLES
 
@@ -43,13 +43,15 @@ def run_with_log(label, fn):
     return result
 
 
-def show_checks(checks):
-    failed = [c for c in checks if not c.passed]
+def show_checks(result):
+    checks, failed = result.checks, result.failed
     if failed:
         st.error(f"{len(failed)} of {len(checks)} checks failed. The target does not match the source.")
     else:
         st.success(f"All {len(checks)} checks passed. The target matches the source.")
-    st.dataframe(as_table(checks), hide_index=True, width="stretch", height=36 * (len(checks) + 1))
+    table = pd.DataFrame([{"Result": "Pass" if c.passed else "Fail", "Check": c.label,
+                           "Source": c.source, "Target": c.target} for c in checks])
+    st.dataframe(table, hide_index=True, width="stretch", height=36 * (len(checks) + 1))
 
 
 st.sidebar.title("Pipeshift")

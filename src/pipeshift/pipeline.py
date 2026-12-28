@@ -36,15 +36,14 @@ def main(argv=None) -> int:
     args = parser.parse_args(argv)
     try:
         if args.phase == "run":
-            checks = run_pipeline()["reconcile"]
+            result = run_pipeline()["reconcile"]
         else:
             result = PHASES[args.phase]()
-            checks = result if args.phase == "reconcile" else []
     except (RuntimeError, FileNotFoundError, SQLAlchemyError) as error:
         print(f"pipeshift: {error}", file=sys.stderr)
         return 2
     # A scheduler or CI job has to see a failed reconciliation as a failed run.
-    return 0 if all(c.passed for c in checks) else 1
+    return 1 if args.phase in ("run", "reconcile") and result.failed else 0
 
 
 if __name__ == "__main__":

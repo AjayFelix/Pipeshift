@@ -7,11 +7,11 @@ from pipeshift.config import get_settings
 from pipeshift.extract import run_extract
 from pipeshift.load import connect_target
 from pipeshift.pipeline import main
-from pipeshift.reconcile import run_reconcile
+from pipeshift.reconcile import Reconciliation, run_reconcile
 
 
 def failed_checks():
-    return {c.name for c in run_reconcile() if not c.passed}
+    return {c.label for c in run_reconcile().failed}
 
 
 def test_every_check_passes_after_a_clean_migration(migrated):
@@ -49,10 +49,11 @@ def test_columns_with_blanks_keep_their_type(migrated, table, column, expected):
 @pytest.mark.parametrize(("fault", "caught_by"), [
     ("DELETE FROM fact_vle_interaction WHERE source_id = 1", "Rows: interactions"),
     ("INSERT INTO fact_vle_interaction SELECT * FROM fact_vle_interaction WHERE source_id = 1",
-     "Repeated rows: interactions"),
-    ("UPDATE fact_vle_interaction SET sum_click = sum_click + 1 WHERE source_id = 1", "Total: clicks"),
+     "Keys: repeated interactions"),
+    ("UPDATE fact_vle_interaction SET sum_click = sum_click + 1 WHERE source_id = 1", "Totals: clicks"),
     ("UPDATE fact_assessment_submission SET score = 0 WHERE score IS NULL", "Blanks: scores"),
-    ("UPDATE fact_vle_interaction SET student_key = -1 WHERE source_id = 1", "Broken links: interactions"),
+    ("UPDATE fact_vle_interaction SET student_key = -1 WHERE source_id = 1",
+     "Keys: interactions with a broken link"),
 ])
 def test_reconciliation_catches(migrated, fault, caught_by):
     with connect_target() as con:
@@ -63,7 +64,7 @@ def test_reconciliation_catches(migrated, fault, caught_by):
 def test_rows_on_the_wrong_course_are_caught_when_counts_and_totals_match(migrated):
     with connect_target() as con:
         con.execute("UPDATE fact_vle_interaction SET course_key = course_key % 6 + 1 WHERE source_id = 1")
-    assert failed_checks() == {"Clicks per course"}
+    assert failed_checks() == {"Per course: clicks"}
 
 
 def test_command_line_reports_a_failed_reconciliation(migrated):
@@ -92,3 +93,19 @@ def test_a_row_the_star_schema_cannot_hold_is_reported(migrated):
         with conn, conn.cursor() as cur:
             cur.execute("DELETE FROM student_vle WHERE id = %s", (new_id,))
         conn.close()
+
+
+def test_the_latest_result_is_recorded_without_credentials(migrated):
+    with connect_target() as con:
+        con.execute("DELETE FROM fact_vle_interaction WHERE source_id = 1")
+    result = run_reconcile()
+    path = get_settings().reconciliation_path
+    saved = Reconciliation.load(path)
+    assert saved.checks == result.checks
+    assert saved.source.endswith("/pipeshift_test")
+    assert "@" not in saved.source
+    assert {c.label: c.difference for c in saved.failed}["Rows: interactions"] == "1 fewer"
+
+
+def test_no_record_before_the_first_check(tmp_path):
+    assert Reconciliation.load(tmp_path / "none.json") is None
