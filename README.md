@@ -7,6 +7,8 @@ MotherDuck, then **proves that the data arrived intact**. After every load it
 compares the source and the target with 19 checks, and the run fails if any of
 them disagree.
 
+Built by Ajay Felix — portfolio: https://ajayfelix.dev
+
 <picture>
   <source media="(prefers-color-scheme: dark)" srcset="docs/match-dark.png">
   <img alt="The Pipeshift dashboard, headed Source and target match. PostgreSQL values on the left meet equal DuckDB values on the right." src="docs/match-light.png">
