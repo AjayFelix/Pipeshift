@@ -1,136 +1,148 @@
-# DMT — PostgreSQL to MotherDuck Migration Tool
+# Pipeshift
 
-Migrates the OULAD (Open University Learning Analytics Dataset) from
-PostgreSQL (OLTP) into MotherDuck (serverless cloud OLAP), and demonstrates
-*why*: a scaled benchmark panel runs the same analytical query against both
-engines at increasing row counts. Postgres wins at small scale; MotherDuck
-overtakes it once the data gets large — which is the whole point.
+[![CI](https://github.com/AjayFelix/Pipeshift/actions/workflows/ci.yml/badge.svg)](https://github.com/AjayFelix/Pipeshift/actions/workflows/ci.yml)
 
-## Prerequisites
+Pipeshift migrates a PostgreSQL database into a star schema in DuckDB or
+MotherDuck, then **proves that the data arrived intact**. After every load it
+compares the source and the target with 19 checks, and the run fails if any of
+them disagree.
 
-- Python 3.10+
-- PostgreSQL running locally (`pg_isready` should say "accepting connections")
-- A free [MotherDuck](https://motherduck.com) account — sign up, then grab a
-  service token from **Settings -> Tokens**
+![The Reconcile page, showing source and target values side by side for each check](docs/reconcile.png)
 
-## 1. Set up the environment
+## Why reconciliation is built in
+
+Matching row counts do not prove a migration is correct. Rows can be joined to
+the wrong course, or a blank score can become zero, and every count still
+matches. Pipeshift therefore asks both databases the same questions:
+
+| Check | Fault it catches |
+| --- | --- |
+| Row counts | Rows lost or added |
+| Totals of clicks, scores and weights | Values changed on the way |
+| Blank counts | Blanks turned into zeros, or the reverse |
+| Totals per course | Rows attached to the wrong course |
+| Repeated keys and broken links | A star schema that gives wrong answers when joined |
+
+The tests damage the target on purpose, one fault at a time, and confirm that
+the right check fails.
+
+## How it works
+
+```mermaid
+flowchart LR
+    PG[(PostgreSQL<br>7 tables)] -->|extract| ST[Parquet<br>staging]
+    ST -->|transform| SS[Star schema<br>Parquet]
+    SS -->|load| TG[(DuckDB or<br>MotherDuck)]
+    PG -.->|reconcile| RC{19 checks}
+    TG -.->|reconcile| RC
+```
+
+| Phase | What it does |
+| --- | --- |
+| [Extract](src/pipeshift/extract.py) | Reads all tables in one consistent snapshot. The 10.6M-row table is read in batches of 500,000 by primary key, so memory use stays flat. |
+| [Transform](src/pipeshift/transform.py) | Builds 3 dimensions and 2 fact tables in DuckDB, with every numeric column cast to a declared type. |
+| [Load](src/pipeshift/load.py) | Writes the star schema to a local DuckDB file or to MotherDuck. |
+| [Reconcile](src/pipeshift/reconcile.py) | Compares PostgreSQL with the target directly, without using the staging files. |
+
+## Try it
+
+You need Python 3.11 or later and a running PostgreSQL. No cloud account or
+download is needed, because the quick start uses a small generated dataset.
 
 ```bash
-python3 -m venv .venv
-source .venv/bin/activate
-pip install -r requirements.txt
+git clone https://github.com/AjayFelix/Pipeshift.git
+cd Pipeshift
+python3 -m venv .venv && source .venv/bin/activate
+pip install -e .
+
+createdb pipeshift
+cp .env.example .env                     # edit POSTGRES_DSN if you need a user or password
+
+python scripts/make_sample.py            # generate the sample files
+python scripts/load_source.py --sample   # load them into PostgreSQL
+pipeshift                                # extract, transform, load, reconcile
 ```
+
+The run ends like this (shortened):
+
+```
+PASS  Rows: interactions             source        200,000  target        200,000
+PASS  Total: clicks                  source      3,102,336  target      3,102,336
+PASS  Blanks: scores                 source            376  target            376
+PASS  Clicks per course              source      6 courses  target      6 courses
+reconciliation: 19 of 19 checks passed
+```
+
+`pipeshift` exits with 0 when everything matches, 1 when a check fails and 2 when
+a phase cannot run, so a scheduler can act on the result. To run one phase, name
+it: `pipeshift extract`.
+
+For the dashboard, run `streamlit run app.py`.
+
+### Use the full dataset
 
 ```bash
-cp .env.example .env
+python scripts/download_data.py          # 44 MB
+python scripts/load_source.py            # replaces the sample in PostgreSQL
+pipeshift
 ```
 
-Open `.env` and fill in `MOTHERDUCK_TOKEN` with the token from your MotherDuck
-account. `POSTGRES_DSN` and `MOTHERDUCK_DB` already have working defaults.
+### Use MotherDuck as the target
 
-## 2. Create the Postgres database
+Put a [MotherDuck](https://motherduck.com) token in `.env` as `MOTHERDUCK_TOKEN`
+and run `pipeshift` again.
 
-```bash
-createdb dmt
-```
+## Benchmark: when does the move pay off?
 
-(The target MotherDuck database doesn't need to be created manually — the
-Load phase creates it automatically on first connect.)
+The same aggregation over the same rows, on local PostgreSQL and on MotherDuck
+(median of 3 runs, full dataset, measured on 1 November 2026 with version 1):
 
-## 3. Get the data in
+| Rows read | PostgreSQL | MotherDuck |
+| ---: | ---: | ---: |
+| 100,000 | **0.027 s** | 0.218 s |
+| 1,000,000 | **0.181 s** | 0.452 s |
+| 10,655,280 | 2.068 s | **1.268 s** |
 
-```bash
-python3 scripts/download_data.py   # one-time: fetches OULAD, no login needed (44MB)
-python3 scripts/load_source.py     # one-time: loads the 7 CSVs into Postgres (~40s)
-```
+For small reads, PostgreSQL wins, partly because MotherDuck's times include the
+trip over the network. On the full table, the column store is faster even with
+that cost. To measure it on your own machine, use the Benchmark page or run
+`python -m pipeshift.benchmark`.
 
-`load_source.py` applies the schema (`scripts/schema.sql`) and bulk-loads via
-`COPY`, including the ~10.6M-row `student_vle` table. You should see row
-counts for all 7 tables printed, ending in `done`.
+## Design decisions
 
-## 4. Run it
+- **Types are declared, not inferred.** pandas turns a whole-number column with
+  blanks into decimals, so day `19` would arrive as `19.0`. The extract uses
+  nullable types, the transform casts each number, and a test covers it.
+- **One row per student per course.** Results and registration dates belong to an
+  enrolment, so `dim_student` is keyed on student and course, not on student
+  alone.
+- **DuckDB is the default target.** Anyone can run the project without an account,
+  and the same code loads MotherDuck when a token is present.
 
-```bash
-streamlit run app.py
-```
+## Limits
 
-This opens the dashboard with four panels:
-
-- **Pipeline** — buttons to run Extract / Transform / Load individually, or
-  the full pipeline in one go, with a live log of progress.
-- **Table Browser** — row counts and a preview of each star-schema table, read
-  live from MotherDuck.
-- **Ad-hoc SQL** — run any query against MotherDuck and see the result.
-- **Benchmark** — the centerpiece. Runs the same query against Postgres and
-  MotherDuck at 100K / 1M / and the full ~10.6M row slice, and plots latency
-  for both. Takes about 10-15 seconds.
-
-First time through, use the **Pipeline** panel and click **Run Full
-Pipeline** (or run the command below) before using the other three panels —
-they all read from MotherDuck, which is only populated after the Load phase.
-
-### Running the pipeline from the command line instead
-
-```bash
-PYTHONPATH=src python3 -m dmt.pipeline   # extract -> transform -> load, in order
-```
-
-Or one phase at a time: `python3 -m dmt.extract`, `dmt.transform`, `dmt.load`
-(same `PYTHONPATH=src` prefix).
-
-## Architecture
-
-```
-OULAD zip -> PostgreSQL (OLTP, 7 normalized tables)
-          -> Extract  (chunked, Postgres -> Parquet staging)
-          -> Transform (DuckDB, Parquet -> star schema)
-          -> Load     (star schema Parquet -> MotherDuck)
-          -> Streamlit dashboard (pipeline control, browser, SQL, benchmark)
-```
-
-Star schema: `dim_course`, `dim_student`, `dim_assessment`,
-`fact_assessment_submission`, `fact_vle_interaction` (the large fact table,
-10.6M rows, ~33MB as Parquet).
-
-## What a working run looks like
-
-```
-$ python3 scripts/load_source.py
-...
-student_vle: loaded 10655280 rows in 23.5s
-student_vle indexes built in 10.0s
-done
-
-$ PYTHONPATH=src python3 -m dmt.benchmark
-postgres   n=    100000: median 0.027s over 3 runs
-motherduck n=    100000: median 0.218s over 3 runs
-postgres   n=   1000000: median 0.181s over 3 runs
-motherduck n=   1000000: median 0.452s over 3 runs
-postgres   n=  10655280: median 2.068s over 3 runs
-motherduck n=  10655280: median 1.268s over 3 runs
-```
-
-Postgres is faster at small scale (lower per-query overhead); MotherDuck
-overtakes it at full scale, which is the result the project is built to show.
-Exact numbers vary run to run but the crossover pattern should hold.
+- Each run is a full reload. There is no incremental load.
+- Tables are replaced one after another, so someone querying during a load could
+  briefly see new and old tables together.
+- Reconciliation reads the live source. If the source changes after the extract,
+  the checks will report a difference.
+- The automated tests cover the DuckDB target. The MotherDuck target needs an
+  account, so it is not part of CI.
 
 ## Tests
 
 ```bash
-python3 -m pytest tests/
+pip install -e ".[dev]"
+pytest
 ```
 
-Checks that every pipeline stage preserves row counts end to end (no silent
-row loss through the extract/transform joins).
+The tests create a temporary `pipeshift_test` database and remove it afterwards.
+If your PostgreSQL needs a login, set
+`PIPESHIFT_TEST_SERVER=postgresql://user:password@localhost:5432`.
 
-## Troubleshooting
+## Data
 
-- **`psycopg2.errors.InvalidTextRepresentation` on load** — shouldn't happen;
-  `load_source.py` already cleans the OULAD `?` missing-value marker before
-  it reaches Postgres's `COPY`.
-- **`MOTHERDUCK_TOKEN is not set`** — check `.env` has the token filled in
-  and you're running commands from the project root (`python-dotenv` loads
-  `.env` from the current working directory).
-- **Load phase looks stuck on `fact_vle_interaction`** — it's uploading
-  ~10.6M rows to MotherDuck; on the free tier this took about 7 minutes in
-  testing. Everything else loads in a few seconds.
+The full dataset is the [Open University Learning Analytics Dataset](https://archive.ics.uci.edu/dataset/349/open+university+learning+analytics+dataset)
+(OULAD) by Kuzilek, Hlosta and Zdrahal, *Scientific Data* 4, 170171 (2017),
+licensed under CC BY 4.0. The sample from `make_sample.py` is random and describes
+no real student.
