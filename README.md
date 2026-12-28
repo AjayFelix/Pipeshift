@@ -7,7 +7,10 @@ MotherDuck, then **proves that the data arrived intact**. After every load it
 compares the source and the target with 19 checks, and the run fails if any of
 them disagree.
 
-![The Reconcile page, showing source and target values side by side for each check](docs/reconcile.png)
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="docs/match-dark.png">
+  <img alt="The Pipeshift dashboard, headed Source and target match. PostgreSQL values on the left meet equal DuckDB values on the right." src="docs/match-light.png">
+</picture>
 
 ## Why reconciliation is built in
 
@@ -23,8 +26,17 @@ matches. Pipeshift therefore asks both databases the same questions:
 | Totals per course | Rows attached to the wrong course |
 | Repeated keys and broken links | A star schema that gives wrong answers when joined |
 
-The tests damage the target on purpose, one fault at a time, and confirm that
-the right check fails.
+Here is the same migration after 412 rows were deleted and the blank scores were
+set to zero on purpose. The submissions count and the score total still match, and
+the blank count gives the fault away:
+
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="docs/differ-dark.png">
+  <img alt="The dashboard headed Source and target differ. Interactions, clicks and blank scores are marked in red with the size of each difference." src="docs/differ-light.png">
+</picture>
+
+The automated tests do the same: they damage the target one fault at a time and
+confirm that the right check fails.
 
 ## How it works
 
@@ -66,18 +78,29 @@ pipeshift                                # extract, transform, load, reconcile
 The run ends like this (shortened):
 
 ```
-PASS  Rows: interactions             source        200,000  target        200,000
-PASS  Total: clicks                  source      3,102,336  target      3,102,336
-PASS  Blanks: scores                 source            376  target            376
-PASS  Clicks per course              source      6 courses  target      6 courses
+PASS  Rows: interactions                     source      200,000  target      200,000
+PASS  Totals: clicks                         source    3,102,336  target    3,102,336
+PASS  Blanks: scores                         source          376  target          376
+PASS  Per course: clicks                     source    6 courses  target    6 courses
 reconciliation: 19 of 19 checks passed
 ```
 
 `pipeshift` exits with 0 when everything matches, 1 when a check fails and 2 when
 a phase cannot run, so a scheduler can act on the result. To run one phase, name
-it: `pipeshift extract`.
+it: `pipeshift extract`. The latest result is also saved to
+`data/reconciliation.json` with the time and the databases compared.
 
-For the dashboard, run `streamlit run app.py`.
+### Open the dashboard
+
+```bash
+streamlit run app.py
+```
+
+| Page | What you can do |
+| --- | --- |
+| Migration | Run the migration and read the ledger of source and target values. It opens with the last recorded result, including one from the command line. |
+| Explore | Look through the star schema and query it with SQL. Only `SELECT` is accepted. |
+| Benchmark | Time the same query on both engines. |
 
 ### Use the full dataset
 
@@ -146,3 +169,6 @@ The full dataset is the [Open University Learning Analytics Dataset](https://arc
 (OULAD) by Kuzilek, Hlosta and Zdrahal, *Scientific Data* 4, 170171 (2017),
 licensed under CC BY 4.0. The sample from `make_sample.py` is random and describes
 no real student.
+
+The dashboard uses the IBM Plex fonts, included under the
+[SIL Open Font License](static/fonts/OFL.txt).
