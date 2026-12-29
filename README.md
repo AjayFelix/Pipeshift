@@ -144,6 +144,19 @@ that cost. To measure it on your own machine, use the Benchmark page or run
 - **DuckDB is the default target.** Anyone can run the project without an account,
   and the same code loads MotherDuck when a token is present.
 
+## Pipeshift and DataBridge
+
+I built two migration projects that answer different questions.
+
+| | Pipeshift | [DataBridge](https://github.com/AjayFelix/DataBridge) |
+| --- | --- | --- |
+| Question | How do you prove a large migration is correct? | How do you migrate without writing new code for each table? |
+| Transformation | Written in Python and SQL | Written in an Excel mapping sheet |
+| Loading | Everything, on each run | Only what changed |
+| Bad data | Any difference fails the run | Held back, with a reason for each row |
+| Data | A public dataset, 10.6 million rows | An invented bank, 75,000 transactions |
+| Target | DuckDB or MotherDuck | DuckDB |
+
 ## Limits
 
 - Each run is a full reload. There is no incremental load.
